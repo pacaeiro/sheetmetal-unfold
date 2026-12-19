@@ -124,6 +124,7 @@ class SheetMetalPanel(QWidget):
         self._mesh = app.scene.mesh
         self._table_edges = []
         self._corners = []
+        self._junction_keys = set()
         self._preview_layers = None
         self._relief_error = None
 
@@ -343,6 +344,11 @@ class SheetMetalPanel(QWidget):
             self._relief_width.setValue(width / 1000)
             self._relief_length.setValue(length / 1000)
             self._relief_offset.setValue(offset / 1000)
+        elif key in self._junction_keys:
+            self._relief_kind.setCurrentIndex(self._relief_kind.findData("round"))
+            self._relief_width.setValue(.004)
+            self._relief_length.setValue(.004)
+            self._relief_offset.setValue(0)
         for widget in widgets:
             widget.blockSignals(False)
         self._update_relief_controls()
@@ -351,14 +357,16 @@ class SheetMetalPanel(QWidget):
     def _update_relief_controls(self) -> None:
         available = self._corner_choice.currentIndex() >= 0
         enabled = available and self._relief_enabled.isChecked()
+        index = self._corner_choice.currentIndex()
+        junction = available and self._corners[index][0] in self._junction_keys
         self._relief_enabled.setEnabled(available)
-        self._relief_kind.setEnabled(enabled)
+        self._relief_kind.setEnabled(enabled and not junction)
         kind = self._relief_kind.currentData()
         self._width_label.setText(tr("Radius") if kind == "round" else
                                   tr("Size") if kind == "square" else tr("Width"))
         self._relief_width.setEnabled(enabled)
         self._relief_length.setEnabled(enabled and kind in ("obround", "constant"))
-        self._relief_offset.setEnabled(enabled and kind != "constant")
+        self._relief_offset.setEnabled(enabled and kind != "constant" and not junction)
         self._length_label.setText(tr("Depth") if kind == "constant" else tr("Length"))
 
     def _kind_changed(self) -> None:
@@ -393,20 +401,25 @@ class SheetMetalPanel(QWidget):
 
     def _pattern_layers(self, pattern, model):
         layers = pattern.layers(1000)
-        if layers[U.LAYER_BEND_FRONT] or layers[U.LAYER_BEND_BACK]:
-            layers = relief.trim_bends_to_contour(layers)
         layers["CUT_ARCS"] = []
         if not self._roles.reliefs:
+            if layers[U.LAYER_BEND_FRONT] or layers[U.LAYER_BEND_BACK]:
+                layers = relief.trim_bends_to_contour(layers)
             return self._add_holes(pattern, model, layers)
         if pattern.warnings or pattern.unreached:
             raise ValueError(tr("Resolve the unfolding warnings before adding corner reliefs."))
         lookup = dict(self._corners)
         profiles = []
+        junctions = []
         for key, (kind, width, length, offset) in self._roles.reliefs.items():
             if key not in lookup:
                 raise ReliefError(key, tr("A selected relief corner is no longer available."))
             centre, direction, limit = lookup[key]
             try:
+                if key in self._junction_keys:
+                    if kind != "round" or offset != 0:
+                        raise ValueError(tr("Junction reliefs must be centred and round."))
+                    junctions.append((centre, width))
                 profile = relief.shape_path(kind, centre, direction, width, length, offset)
                 bounds = profile.boundingRect()
                 rounded = kind in ("round", "obround")
@@ -431,9 +444,19 @@ class SheetMetalPanel(QWidget):
                 # never need to intersect a previously created arc.
             except ValueError as exc:
                 raise ReliefError(key, str(exc)) from exc
+        if junctions:
+            if any(key not in self._junction_keys and settings[0] not in ("round", "obround")
+                   for key, settings in self._roles.reliefs.items()):
+                raise ValueError(tr(
+                    "Junction reliefs cannot be combined with square or constant-width reliefs."))
+            layers = relief.apply_junction_reliefs(layers, pattern, junctions)
+        elif layers[U.LAYER_BEND_FRONT] or layers[U.LAYER_BEND_BACK]:
+            layers = relief.trim_bends_to_contour(layers)
         ordered = sorted(self._roles.reliefs.items(),
                          key=lambda item: item[1][0] in ("round", "obround"))
         for key, (kind, width, length, offset) in ordered:
+            if key in self._junction_keys:
+                continue
             centre, direction, _ = lookup[key]
             try:
                 if kind in ("round", "obround"):
@@ -559,6 +582,7 @@ class SheetMetalPanel(QWidget):
                       if 0 <= self._corner_choice.currentIndex() < len(self._corners)
                       else None)
         self._corners = []
+        self._junction_keys = set()
         if r.fixed is None:
             self._log.setPlainText(tr("Select and mark a fixed face."))
         elif not r.rips_confirmed:
@@ -602,11 +626,16 @@ class SheetMetalPanel(QWidget):
                 for face, vertex, centre, direction, limit in relief.candidates(pattern):
                     key = (model.face_objs[face], model.vertex_objs[vertex])
                     self._corners.append((key, (centre, direction, limit)))
+                for face, vertex, centre, direction, limit in relief.junction_candidates(pattern):
+                    key = (model.face_objs[face], model.vertex_objs[vertex])
+                    self._corners.append((key, (centre, direction, limit)))
+                    self._junction_keys.add(key)
         self._table.blockSignals(False)
         self._corner_choice.blockSignals(True)
         self._corner_choice.clear()
-        for i in range(len(self._corners)):
-            self._corner_choice.addItem(tr("Corner {n}").format(n=i + 1))
+        for i, (key, _) in enumerate(self._corners):
+            label = tr("Junction {n} (round)") if key in self._junction_keys else tr("Corner {n}")
+            self._corner_choice.addItem(label.format(n=i + 1))
         for i, (key, _) in enumerate(self._corners):
             if key == old_corner:
                 self._corner_choice.setCurrentIndex(i)

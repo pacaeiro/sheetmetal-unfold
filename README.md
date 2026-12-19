@@ -19,7 +19,8 @@ has separate workflows for press-brake bending and rolling.
   red in the 3D view; marked rips are green. The plugin does not choose or
   apply rips automatically.
 - Preview the pattern, list bend angles and add individually configured square,
-  round, obround or constant-width corner reliefs where supported.
+  round, obround or constant-width corner reliefs where supported. Boundary
+  junctions of more than two bends support centred round reliefs.
 - Include supported holes in the pattern and export DXF cut and bend layers:
   `CUT`, `BEND_FRONT` and `BEND_BACK`. Bend lines are clipped to the cut
   contour.
@@ -74,6 +75,9 @@ regardless of the document's display units.
    surface.
 6. Configure any corner reliefs, check the preview and messages, and choose
    **Unfold and export DXF**. After export, choose whether to reset the marks.
+   Junctions are listed separately; enable each desired round relief and set
+   its radius. If several junctions cause crossings, all may need reliefs
+   before the preview and export become available.
 
 ### Rolling
 
@@ -97,8 +101,16 @@ regardless of the document's display units.
   A single K-factor applies to all bends.
 - Non-manifold faces are not traversed. Resegmenting curves can invalidate
   previously marked edges. Suggested rips do not guarantee a valid contour.
-- Reliefs require suitable adjacent bends and a valid closed contour. Their
-  initial dimensions are examples, not manufacturing recommendations.
+- Conventional reliefs require suitable adjacent bends and a valid closed
+  contour. For multi-bend boundary junctions, the round relief is a 2D
+  circular cut centred on the average of the unfolded copies of the vertex;
+  it does not model a 3D corner radius or reproduce SolidWorks corner options.
+  Junction reliefs can be configured together before validating the final
+  contour. The result is rejected if the contour remains invalid, loses face
+  material outside the cuts, disconnects, or splits a bend line. Changing
+  the radius or growth direction may not resolve every geometry. Junction
+  reliefs cannot be combined with square or constant-width reliefs.
+  Initial dimensions are examples, not manufacturing recommendations.
 - Some curved holes are reconstructed from mesh vertices; if reconstruction
   fails they are exported as segments with a warning. Holes that collide with
   bends, other holes, reliefs or the outer contour are rejected.

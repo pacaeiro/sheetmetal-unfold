@@ -7,6 +7,7 @@ import math
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import ezdxf
 import pytest
@@ -726,6 +727,134 @@ def test_bend_crossing_concave_contour_is_split():
     assert len(result["BEND_FRONT"]) == 2
     assert result["BEND_FRONT"][0] == pytest.approx((0, 5, 3, 5))
     assert result["BEND_FRONT"][1] == pytest.approx((7, 5, 10, 5))
+
+
+def _junction_pattern():
+    points = [(-5, -5), (0, 0), (2, 2), (0, 2), (2, 0), (8, 0),
+              (10, 2), (8, 2), (10, 0), (15, -5), (15, 10), (-5, 10)]
+    layers = {"CUT": [(*a, *b) for a, b in zip(points, points[1:] + points[:1])],
+              "BEND_FRONT": [(1, 0, 1, 8), (9, 0, 9, 8)], "BEND_BACK": []}
+    xy = [(1, 1), (-1, 7), (0, 8), (1, 8), (2, 8), (3, 7),
+          (0, 0), (0, 0), (0, 0), (0, 0),
+          (9, 1), (7, 7), (8, 8), (9, 8), (10, 8), (11, 7)]
+    pattern = plugin.U.Pattern()
+    pattern.loops = {j * 4 + i: [base, base + i + 1, base + i + 2]
+                     for j, base in enumerate((0, 10)) for i in range(4)}
+    pattern.polygons = {
+        fi: [(xy[v][0] / 1000, xy[v][1] / 1000) for v in loop]
+        for fi, loop in pattern.loops.items()}
+    pattern.bends = [SimpleNamespace(edge=(base, base + i), angle=1)
+                     for base in (0, 10) for i in (2, 3, 4)]
+    pattern.layers = lambda scale: {key: list(value) for key, value in layers.items()}
+    return pattern, layers
+
+
+def test_junction_candidates_from_real_mesh_are_unique():
+    mesh = Mesh()
+    vertices = [(-.1, 0, 0), (.1, 0, 0), (0, 0, .1),
+                (-.02, .04, .08), (-.04, .07, .07), (-.08, .09, .06),
+                (.02, .04, .08), (.04, .07, .07), (.08, .09, .06)]
+    loops = [[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 5],
+             [1, 6, 2], [1, 7, 6], [1, 8, 7]]
+    faces = [mesh.add_face([QVector3D(*vertices[i]) for i in loop]) for loop in loops]
+    for face in (faces[0], faces[-1]):
+        roles = plugin.Roles()
+        roles.fixed = face
+        roles.bends = plugin.detect_bends(mesh, face, set())
+        pattern, model = plugin.build_pattern(roles, plugin.U.Params())
+        corners = plugin.relief.junction_candidates(pattern)
+        assert len(corners) == 2
+        positions = [model.vertex_objs[vertex].position for _, vertex, *_ in corners]
+        assert all(any((position - QVector3D(*vertices[i])).length() < 1e-8
+                       for position in positions) for i in (0, 1))
+
+
+def test_junction_reliefs_validate_and_clip_together():
+    pattern, layers = _junction_pattern()
+    relief = plugin.relief
+    corners = relief.junction_candidates(pattern)
+    assert {corner[1] for corner in corners} == {0, 10}
+    assert len(corners) == 2
+    with pytest.raises(ValueError, match="crossing"):
+        relief.apply_junction_reliefs(layers, pattern, [((1, 1), 2)])
+    result = relief.apply_junction_reliefs(
+        layers, pattern, [((1, 1), 2), ((9, 1), 2)])
+    relief.contour_path(result["CUT"] + relief._arc_segments(result["CUT_ARCS"]))
+    assert result["BEND_FRONT"][0] == pytest.approx((1, 3, 1, 8))
+    assert result["BEND_FRONT"][1] == pytest.approx((9, 3, 9, 8))
+    with pytest.raises(ValueError, match="overlap"):
+        relief.apply_junction_reliefs(layers, pattern, [((1, 1), 5), ((9, 1), 5)])
+    with pytest.raises(ValueError, match="radius"):
+        relief.apply_junction_reliefs(layers, pattern, [((1, 1), 0)])
+
+    pattern.polygons = {0: [(.0006, .0005), (.0014, .0005), (.001, .008)]}
+    with pytest.raises(ValueError, match="excludes part"):
+        relief.apply_junction_reliefs(layers, pattern, [((1, 1), .2), ((9, 1), 2)])
+    pattern.polygons = {}
+    layers["BEND_FRONT"] = [(-4, 1, 14, 1)]
+    with pytest.raises(ValueError, match="splits a bend"):
+        relief.apply_junction_reliefs(layers, pattern, [((1, 1), 2), ((9, 1), 2)])
+
+
+def test_junction_panel_allows_two_reliefs_before_export(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    pattern, _ = _junction_pattern()
+    mesh = Mesh()
+    face = mesh.add_face([QVector3D(0, 0, 0), QVector3D(.1, 0, 0),
+                          QVector3D(0, .1, 0)])
+    monkeypatch.setattr(mesh, "find_edge", lambda a, b: mesh.edges[0])
+    model = SimpleNamespace(vertex_objs=[object() for _ in range(16)],
+                            face_objs=[face] * len(pattern.loops))
+    monkeypatch.setattr(plugin, "build_pattern", lambda *args: (pattern, model))
+
+    class Scene:
+        selection = {face}
+    scene = Scene()
+    scene.mesh = mesh
+
+    class Viewport:
+        def update(self): pass
+        def flash_status(self, *args): pass
+
+    class Extension:
+        viewport = Viewport()
+    extension = Extension()
+    extension.scene = scene
+    roles = plugin.Roles()
+    roles.fixed = face
+    roles.rips_confirmed = roles.bends_confirmed = True
+    panel = plugin.SheetMetalPanel(extension, roles)
+    assert len(panel._junction_keys) == 2
+    assert not panel._run.isEnabled()
+    for i, (key, _) in enumerate(panel._corners):
+        panel._corner_choice.setCurrentIndex(i)
+        assert roles.corner is key[1]
+        assert panel._relief_kind.currentData() == "round"
+        assert not panel._relief_kind.isEnabled()
+        assert not panel._relief_offset.isEnabled()
+        panel._relief_width.setValue(.002)
+        panel._relief_enabled.setChecked(True)
+        assert panel._run.isEnabled() == (i == 1)
+    expected = panel._preview_layers
+    assert expected and len(expected["CUT_ARCS"]) > 0
+    path = tmp_path / "junctions.dxf"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(path), "DXF"))
+    monkeypatch.setattr(QMessageBox, "information", lambda *args: QMessageBox.No)
+    panel._export()
+    doc = ezdxf.readfile(path)
+    assert len(doc.modelspace().query('LINE[layer=="CUT"]')) == len(expected["CUT"])
+    arcs = list(doc.modelspace().query('ARC[layer=="CUT"]'))
+    assert len(arcs) == len(expected["CUT_ARCS"])
+    for actual, (x, y, radius, start, sweep) in zip(arcs, expected["CUT_ARCS"]):
+        assert (actual.dxf.center.x, actual.dxf.center.y, actual.dxf.radius,
+                actual.dxf.start_angle, actual.dxf.end_angle) == pytest.approx(
+                    (x, y, radius, math.degrees(start) % 360,
+                     math.degrees(start + sweep) % 360))
+    panel._relief_width.setValue(.02)
+    assert not panel._run.isEnabled()
+    assert "too large" in panel._log.toPlainText().lower()
+    panel.close()
+    assert app is not None
 
 
 def test_notched_flange_bend_is_trimmed_in_preview_and_export(tmp_path, monkeypatch):

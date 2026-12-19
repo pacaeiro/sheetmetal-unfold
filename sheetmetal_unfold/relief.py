@@ -39,6 +39,10 @@ def _overlap(a, b, c, d):
 
 def contour_path(segments):
     """Make a closed path, refusing ambiguous or self-intersecting cuts."""
+    return _contour_path(segments, False)
+
+
+def _contour_path(segments, allow_crossings):
     if not segments:
         raise ValueError("The cut contour is empty.")
     edges = []
@@ -65,7 +69,7 @@ def contour_path(segments):
             if {a, b} & {c, d}:
                 continue
             kind, _ = QLineF(*p, *q).intersects(QLineF(*r, *s))
-            if kind == QLineF.BoundedIntersection:
+            if kind == QLineF.BoundedIntersection and not allow_crossings:
                 raise ValueError("The cut contour has crossing lines.")
     path = QPainterPath()
     path.setFillRule(Qt.OddEvenFill)
@@ -135,6 +139,46 @@ def candidates(pattern):
             diagonal = (diagonal[0] / length, diagonal[1] / length)
             found.append((face_index, vertex, centre, diagonal,
                           min(math.dist(a, b), math.dist(c, d)) / 2))
+    return found
+
+
+def junction_candidates(pattern):
+    """Boundary vertices shared by more than two unfolded bends."""
+    incident = defaultdict(list)
+    for bend in pattern.bends:
+        if abs(bend.angle) > 1e-9:
+            for vertex in bend.edge:
+                incident[vertex].append(bend)
+    crossed = {frozenset(b.edge) for b in pattern.bends}
+    boundary = defaultdict(int)
+    for face, loop in pattern.loops.items():
+        if face not in pattern.polygons:
+            continue
+        for a, b in zip(loop, loop[1:] + loop[:1]):
+            if frozenset((a, b)) not in crossed:
+                boundary[a] += 1
+                boundary[b] += 1
+    found = []
+    for vertex, touching in incident.items():
+        if len(touching) <= 2 or boundary[vertex] != 2:
+            continue
+        positions = []
+        limits = []
+        faces = []
+        for face, loop in pattern.loops.items():
+            if face not in pattern.polygons or vertex not in loop:
+                continue
+            i = loop.index(vertex)
+            poly = pattern.polygons[face]
+            point = tuple(1000 * p for p in poly[i])
+            positions.append(point)
+            faces.append(face)
+            for neighbour in (poly[i - 1], poly[(i + 1) % len(poly)]):
+                limits.append(math.dist(point, tuple(1000 * p for p in neighbour)))
+        if not positions or not limits or min(limits) <= TOL:
+            continue
+        centre = tuple(sum(p[i] for p in positions) / len(positions) for i in (0, 1))
+        found.append((faces[0], vertex, centre, (1.0, 0.0), min(limits) / 2))
     return found
 
 
@@ -267,8 +311,13 @@ def _lerp(a, b, t):
 
 
 def trim_bends_to_contour(layers):
-    """Keep the portions of bend lines inside or on the straight cut boundary."""
-    contour = contour_path(layers["CUT"])
+    """Keep the portions of bend lines inside or on the cut boundary."""
+    return _trim_bends_to_contour(layers, False)
+
+
+def _trim_bends_to_contour(layers, reject_split):
+    arcs = layers.get("CUT_ARCS", [])
+    contour = contour_path(layers["CUT"] + _arc_segments(arcs))
     boundary = [(line[:2], line[2:]) for line in layers["CUT"]]
     changed = dict(layers)
     for layer in ("BEND_FRONT", "BEND_BACK"):
@@ -292,6 +341,8 @@ def trim_bends_to_contour(layers):
                              (p[1] - y) * direction[1]) / length ** 2
                         if 0 < t < 1:
                             cuts.append(t)
+            for arc in arcs:
+                cuts.extend(t for t, _ in _line_arc_intersections(a, b, arc))
             kept = []
             for lo, hi in _intervals(cuts, length):
                 mid = _lerp(a, b, (lo + hi) / 2)
@@ -299,11 +350,17 @@ def trim_bends_to_contour(layers):
                     abs(_cross(_sub(d, c), _sub(mid, c))) <= TOL * math.dist(c, d)
                     and math.dist(c, mid) + math.dist(mid, d) <= math.dist(c, d) + TOL
                     for c, d in boundary)
+                on_boundary = on_boundary or any(
+                    abs(math.dist(mid, arc[:2]) - arc[2]) <= TOL and
+                    _arc_fraction(arc, mid) is not None for arc in arcs)
                 if contour.contains(QPointF(*mid)) or on_boundary:
                     if kept and (lo - kept[-1][1]) * length <= TOL:
                         kept[-1] = (kept[-1][0], hi)
                     else:
                         kept.append((lo, hi))
+            if reject_split and len(kept) > 1:
+                raise ValueError(
+                    "The relief splits a bend line. Adjust the relief dimensions or offset.")
             for lo, hi in kept:
                 changed[layer].append((*_lerp(a, b, lo), *_lerp(a, b, hi)))
     return changed
@@ -346,6 +403,105 @@ def _arc_segments(arcs):
         segments.extend((*a, *b) for a, b in zip(points, points[1:])
                         if math.dist(a, b) > TOL)
     return segments
+
+
+def _validate_face_edges(pattern, contour, lines, circles):
+    """Reject missing face material outside the explicitly removed circles."""
+    arcs = [(x, y, radius, start, math.pi)
+            for (x, y), radius in circles for start in (0.0, math.pi)]
+    for poly in pattern.polygons.values():
+        points = [tuple(1000 * value for value in p) for p in poly]
+        for a, b in zip(points, points[1:] + points[:1]):
+            line = QLineF(*a, *b)
+            length = line.length()
+            if length <= TOL:
+                raise ValueError("An unfolded face has a zero-length edge.")
+            cuts = [0.0, 1.0]
+            for x, y, u, v in lines:
+                c, d = (x, y), (u, v)
+                kind, point = line.intersects(QLineF(*c, *d))
+                if kind == QLineF.BoundedIntersection:
+                    cuts.append(math.dist(a, (point.x(), point.y())) / length)
+                elif _overlap(a, b, c, d):
+                    direction = _sub(b, a)
+                    for p in (c, d):
+                        t = ((p[0] - a[0]) * direction[0] +
+                             (p[1] - a[1]) * direction[1]) / length ** 2
+                        if 0 < t < 1:
+                            cuts.append(t)
+            for arc in arcs:
+                cuts.extend(t for t, _ in _line_arc_intersections(a, b, arc))
+            for lo, hi in _intervals(cuts, length):
+                mid = _lerp(a, b, (lo + hi) / 2)
+                if any(math.dist(mid, centre) <= radius + TOL
+                       for centre, radius in circles):
+                    continue
+                on_boundary = any(
+                    abs(_cross((u - x, v - y), (mid[0] - x, mid[1] - y))) <=
+                    TOL * math.dist((x, y), (u, v)) and
+                    math.dist((x, y), mid) + math.dist(mid, (u, v)) <=
+                    math.dist((x, y), (u, v)) + TOL for x, y, u, v in lines)
+                if not on_boundary and not contour.contains(QPointF(*mid)):
+                    raise ValueError(
+                        "The relief contour excludes part of an unfolded face. "
+                        "Adjust the relief dimensions or growth direction.")
+
+
+def _validate_line_arc_intersections(lines, arcs):
+    for x, y, u, v in lines:
+        a, b = (x, y), (u, v)
+        for arc in arcs:
+            for t, fraction in _line_arc_intersections(a, b, arc):
+                if (min(t, 1 - t) * math.dist(a, b) > TOL or
+                        min(fraction, 1 - fraction) * arc[2] * arc[4] > TOL):
+                    raise ValueError("The cut contour has crossing lines and arcs.")
+
+
+def apply_junction_reliefs(layers, pattern, circles):
+    """Subtract selected junction circles together before validating the contour."""
+    if not circles:
+        raise ValueError("No junction reliefs selected.")
+    for i, (centre, radius) in enumerate(circles):
+        if not all(math.isfinite(x) for x in (*centre, radius)) or radius <= TOL:
+            raise ValueError("Relief radius must be positive and finite.")
+        if any(math.dist(centre, other) <= radius + other_radius + TOL
+               for other, other_radius in circles[:i]):
+            raise ValueError("Relief profiles overlap.")
+    original = _contour_path(layers["CUT"], True)
+    arcs = [(x, y, radius, start, math.pi)
+            for (x, y), radius in circles for start in (0.0, math.pi)]
+    arc_cuts = [[0.0, 1.0] for _ in arcs]
+    kept_lines = []
+    for x, y, u, v in layers["CUT"]:
+        a, b = (x, y), (u, v)
+        cuts = [0.0, 1.0]
+        for i, arc in enumerate(arcs):
+            for t, fraction in _line_arc_intersections(a, b, arc):
+                cuts.append(t)
+                arc_cuts[i].append(fraction)
+        for lo, hi in _intervals(cuts, math.dist(a, b)):
+            mid = _lerp(a, b, (lo + hi) / 2)
+            if not any(math.dist(mid, centre) < radius for centre, radius in circles):
+                kept_lines.append((*_lerp(a, b, lo), *_lerp(a, b, hi)))
+    kept_arcs = []
+    added = [0] * len(circles)
+    for i, (arc, cuts) in enumerate(zip(arcs, arc_cuts)):
+        for lo, hi in _intervals(cuts, arc[2] * arc[4]):
+            mid = _point_on_arc(arc, (lo + hi) / 2)
+            if original.contains(QPointF(*mid)):
+                kept_arcs.append((arc[0], arc[1], arc[2],
+                                  arc[3] + lo * arc[4], (hi - lo) * arc[4]))
+                added[i // 2] += 1
+    if not all(added):
+        raise ValueError("A relief does not intersect the sheet boundary.")
+    _validate_line_arc_intersections(kept_lines, kept_arcs)
+    contour = contour_path(kept_lines + _arc_segments(kept_arcs))
+    if len(contour.toSubpathPolygons()) != 1:
+        raise ValueError("The relief disconnects the sheet or makes an enclosed hole.")
+    _validate_face_edges(pattern, contour, kept_lines, circles)
+    changed = dict(layers)
+    changed["CUT"], changed["CUT_ARCS"] = kept_lines, kept_arcs
+    return _trim_bends_to_contour(changed, True)
 
 
 def apply_rounded_relief(layers, kind, centre, diagonal, width, length, offset):
